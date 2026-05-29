@@ -1,0 +1,8 @@
+{
+  "trunk": {
+    "name": "Twilio Kars Inbound",
+    "numbers": ["+33939241480"],
+    "auth_username": "",
+    "auth_password": ""
+  }
+}

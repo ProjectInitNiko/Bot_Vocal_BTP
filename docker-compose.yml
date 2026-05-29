@@ -1,0 +1,6 @@
+services:
+  voice-agent:
+    build: .
+    command: node dist/agent/index.js start
+    env_file: .env
+    restart: unless-stopped

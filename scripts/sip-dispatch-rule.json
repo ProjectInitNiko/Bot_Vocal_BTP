@@ -1,0 +1,9 @@
+{
+  "rule": {
+    "dispatchRuleIndividual": {
+      "roomPrefix": "call-"
+    },
+    "trunkIds": ["ST_htgPoPP4uCTy"],
+    "hidePhoneNumber": false
+  }
+}
