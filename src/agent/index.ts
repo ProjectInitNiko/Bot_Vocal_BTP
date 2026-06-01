@@ -21,7 +21,8 @@ import { AudioSource, AudioFrame, LocalAudioTrack, TrackPublishOptions, TrackSou
 import { StartSensitivity, EndSensitivity } from '@google/genai';
 import { buildStaticKarsPrompt } from './prompt-builder.js';
 import { NoiseGateProcessor } from './noise-gate.js';
-import { TelephonyBackgroundVoiceCancellation } from '@livekit/noise-cancellation-node';
+import { NoiseCancellation, BackgroundVoiceCancellation, TelephonyBackgroundVoiceCancellation } from '@livekit/noise-cancellation-node';
+void BackgroundVoiceCancellation; void TelephonyBackgroundVoiceCancellation; // variantes gardées sous la main pour A/B
 
 const SAMPLE_RATE = 24000;
 const FRAME_SAMPLES = 480;
@@ -125,10 +126,22 @@ export default defineAgent({
       realtimeInputConfig: {
         automaticActivityDetection: {
           startOfSpeechSensitivity: StartSensitivity.START_SENSITIVITY_HIGH,
-          endOfSpeechSensitivity: EndSensitivity.END_SENSITIVITY_LOW,
+          // Réglages vitesse : on détecte la fin de tour plus tôt (HIGH) et on
+          // réduit l'attente de silence (500→300ms) pour que le bot réponde plus
+          // vite. À recalibrer par paliers si le bot coupe des appelants qui hésitent.
+          endOfSpeechSensitivity: EndSensitivity.END_SENSITIVITY_HIGH,
           prefixPaddingMs: 200,
-          silenceDurationMs: 500,
+          silenceDurationMs: 300,
         },
+      },
+      // Compression de contexte (fenêtre glissante). SANS ça, Gemini Live
+      // accumule TOUT l'audio de l'appel en contexte (vu dans les logs : tokens
+      // audio 294→1528 et croissant), ce qui sature le contexte vers ~1 min et
+      // dégrade la transcription d'entrée → la voix FR ressort en charabia /
+      // autres langues, le bot "n'entend plus". La fenêtre glissante jette le
+      // vieux contexte → sessions longues stables.
+      contextWindowCompression: {
+        slidingWindow: {},
       },
     });
 
@@ -174,17 +187,18 @@ export default defineAgent({
       recordLine(`[${ts}] [${who}] ${text}${cut}`);
     });
 
-    // Annulation de bruit/écho LiveKit, version TÉLÉPHONIE (audio 8 kHz Twilio).
-    // Remplace le noise gate RMS custom : nettoie l'entrée sans hacher la voix de
-    // l'appelant, pour que le VAD de Gemini voie du vrai silence → fin de tour
-    // détectée vite → fin des trous de 20-40 s. (Ancien gate gardé en réserve :
-    // const noiseGate = new NoiseGateProcessor(300, 10, 150);)
-
+    // Annulation de bruit LiveKit. DIAGNOSTIC (29/05) : la variante
+    // TelephonyBackgroundVoiceCancellation() supprime les VOIX de fond et, avec
+    // l'écho de la ligne, prenait la voix de l'appelant pour du fond → Gemini
+    // recevait du quasi-silence → transcription en charabia ("Allô", autres
+    // langues) → "j'ai pas entendu". On passe à NoiseCancellation() : enlève le
+    // bruit mais NE touche PAS aux voix. (Variantes plus agressives importées
+    // au-dessus pour A/B si besoin.)
     await session.start({
       agent,
       room: ctx.room,
       inputOptions: {
-        noiseCancellation: TelephonyBackgroundVoiceCancellation(),
+        noiseCancellation: NoiseCancellation(),
       },
     });
 

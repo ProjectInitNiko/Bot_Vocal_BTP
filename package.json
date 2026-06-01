@@ -18,6 +18,7 @@
     "@google/genai": "^1.50.1",
     "@livekit/agents": "^1.2.8",
     "@livekit/agents-plugin-google": "^1.2.8",
+    "@livekit/noise-cancellation-node": "^0.1.9",
     "@livekit/rtc-node": "^0.13.25",
     "@supabase/supabase-js": "^2.49.0",
     "googleapis": "^148.0.0",
