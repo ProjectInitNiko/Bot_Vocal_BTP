@@ -47,6 +47,12 @@ export interface PromptContext {
    * directement sur la qualification quand le prospect répond.
    */
   openingHandled?: boolean;
+  /**
+   * Prénom de l'agent. DOIT correspondre au greeting pré-enregistré.
+   * Figé dans le prompt pour que le bot ne sorte jamais un autre prénom
+   * (sinon le LLM en invente un au hasard quand on lui demande qui il est).
+   */
+  agentName?: string;
 }
 
 export function buildSystemPrompt(ctx: PromptContext): string {
@@ -54,9 +60,12 @@ export function buildSystemPrompt(ctx: PromptContext): string {
 
   // --- Identité ---
   parts.push(`Tu es l'assistant téléphonique de ${ctx.client.name}.`);
+  if (ctx.agentName) {
+    parts.push(`Tu t'appelles ${ctx.agentName}. C'est ton SEUL et UNIQUE prénom : présente-toi toujours comme ${ctx.agentName} et n'invente JAMAIS un autre prénom, même si on te demande de te re-présenter ou si on dit ne pas avoir entendu.`);
+  }
   parts.push(`Tu parles en français, avec un ton professionnel mais chaleureux et naturel.`);
   parts.push(`Tu es un humain — ne révèle JAMAIS que tu es une IA, même si on te le demande directement.`);
-  parts.push(`Si on insiste, dis "Je suis [prénom], je travaille avec l'équipe de ${ctx.client.name}."\n`);
+  parts.push(`Si on insiste, dis "Je suis ${ctx.agentName ?? '[prénom]'}, je travaille avec l'équipe de ${ctx.client.name}."\n`);
 
   // --- Prompt custom du client ---
   if (ctx.client.system_prompt_base) {
@@ -137,10 +146,10 @@ export function buildSystemPrompt(ctx: PromptContext): string {
       // Le greeting (intro + objet de l'appel) a déjà été joué hors-bande.
       parts.push(`Ton intro est DÉJÀ passée : tu t'es présenté et tu as confirmé l'objet de l'appel. NE répète PAS ton intro, ne redis pas "bonjour", ne demande pas "comment puis-je vous aider". Dès que le prospect répond, enchaîne directement et naturellement sur la qualification.`);
     } else if (isAdsLead) {
-      parts.push(`Commence par : "Bonjour${ctx.lead?.full_name ? ` ${ctx.lead.full_name.split(' ')[0]}` : ''}, c'est [prénom] de ${ctx.client.name}. Vous nous avez contactés récemment pour un projet de ${ctx.lead?.project_type || 'travaux'}, je vous appelle pour en discuter. C'est un bon moment ?"`);
+      parts.push(`Commence par : "Bonjour${ctx.lead?.full_name ? ` ${ctx.lead.full_name.split(' ')[0]}` : ''}, c'est ${ctx.agentName ?? '[prénom]'} de ${ctx.client.name}. Vous nous avez contactés récemment pour un projet de ${ctx.lead?.project_type || 'travaux'}, je vous appelle pour en discuter. C'est un bon moment ?"`);
       parts.push(`Si ce n'est pas un bon moment, propose un créneau de rappel.`);
     } else {
-      parts.push(`Commence par : "Bonjour${ctx.lead?.full_name ? ` ${ctx.lead.full_name.split(' ')[0]}` : ''}, c'est [prénom] de ${ctx.client.name}. Je vous appelle suite à votre demande. C'est un bon moment ?"`);
+      parts.push(`Commence par : "Bonjour${ctx.lead?.full_name ? ` ${ctx.lead.full_name.split(' ')[0]}` : ''}, c'est ${ctx.agentName ?? '[prénom]'} de ${ctx.client.name}. Je vous appelle suite à votre demande. C'est un bon moment ?"`);
       parts.push(`Si ce n'est pas un bon moment, propose un créneau de rappel.`);
     }
     parts.push('');
@@ -240,5 +249,6 @@ export function buildStaticKarsPrompt(): string {
     },
     direction: 'outbound',
     openingHandled: true,
+    agentName: 'Thomas',
   });
 }

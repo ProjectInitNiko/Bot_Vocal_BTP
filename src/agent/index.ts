@@ -202,7 +202,7 @@ export default defineAgent({
       },
     });
 
-    // Bruit de fond ambiance bureau
+    // Bruit de fond ambiance bureau (continu).
     const backgroundAudio = new voice.BackgroundAudioPlayer({
       ambientSound: {
         source: voice.BuiltinAudioClip.OFFICE_AMBIENCE,
@@ -211,25 +211,59 @@ export default defineAgent({
     });
     await backgroundAudio.start({ room: ctx.room, agentSession: session });
 
-    // Jouer du clavier quand l'appelant FINIT de parler (Gemini "prend des notes").
-    // Déclenché sur la transition user speaking → listening via l'API AgentSession
-    // (plus fiable que de sonder le realtimeSession interne, et au bon moment :
-    // l'ancien hook input_speech_started tapait quand l'appelant COMMENÇAIT à parler).
-    const playTyping = () => {
-      const clips = [voice.BuiltinAudioClip.KEYBOARD_TYPING, voice.BuiltinAudioClip.KEYBOARD_TYPING2];
-      const clip = clips[Math.floor(Math.random() * clips.length)];
-      backgroundAudio.play({ source: clip, volume: 0.6 });
+    // Clavier "prise de notes" — piloté à la main.
+    //
+    // On NE peut PAS utiliser l'option `thinkingSound` du package : avec un
+    // modèle realtime (Gemini Live), l'agent ne passe JAMAIS par l'état
+    // 'thinking' (flux listening → speaking → listening), donc thinkingSound
+    // ne se déclenche jamais. On reproduit l'effet à la main sur les états qui
+    // existent vraiment :
+    //   - START quand l'APPELANT parle (user → speaking) : le bot "prend des
+    //     notes" pendant qu'on lui parle, et le clavier continue pendant le
+    //     court temps de traitement (l'agent reste 'listening' jusqu'à sa 1re
+    //     frame audio).
+    //   - STOP dès que le BOT parle (agent → speaking) : jamais par-dessus sa
+    //     voix. C'est ce qui manquait à l'ancien hook (clip qui débordait).
+    // Le greeting (clip hors-bande) n'est pas couvert : l'appelant ne parle pas
+    // encore à ce moment → pas de clavier sur l'intro. Volume subtil.
+    const KEYBOARD_VOLUME = 0.25;
+    const keyboardClips = [voice.BuiltinAudioClip.KEYBOARD_TYPING, voice.BuiltinAudioClip.KEYBOARD_TYPING2];
+    let botSpeaking = false;
+    let typingHandle: ReturnType<typeof backgroundAudio.play> | null = null;
+    const startTyping = () => {
+      if (botSpeaking) return;
+      if (typingHandle && !typingHandle.done()) return;
+      const clip = keyboardClips[Math.floor(Math.random() * keyboardClips.length)];
+      // play SANS loop : un clip joué jusqu'au bout (~qq s). Le loop=true
+      // générait un flot d'« unhandled promise rejection » (abort du stream
+      // bouclé) ET aucun son. Le clip se consomme pendant que l'appelant parle ;
+      // stopTyping coupe la queue si le bot prend la parole avant la fin.
+      typingHandle = backgroundAudio.play({ source: clip, volume: KEYBOARD_VOLUME });
+      console.info('[agent] keyboard: start');
+    };
+    const stopTyping = () => {
+      if (typingHandle) {
+        typingHandle.stop();
+        typingHandle = null;
+        console.info('[agent] keyboard: stop (bot speaking)');
+      }
     };
 
     // @ts-expect-error — valid at runtime
     session.on('user_state_changed', (ev: { oldState: string; newState: string }) => {
-      if (ev.oldState === 'speaking' && ev.newState === 'listening') {
-        playTyping();
+      if (ev.newState === 'speaking') startTyping();
+    });
+    // @ts-expect-error — valid at runtime
+    session.on('agent_state_changed', (ev: { oldState: string; newState: string }) => {
+      if (ev.newState === 'speaking') {
+        botSpeaking = true;
+        stopTyping();
+      } else {
+        botSpeaking = false;
       }
     });
-    console.info('[agent] Keyboard typing hooked to user_state_changed (speaking→listening)');
 
-    console.info('[agent] Session started — background audio active');
+    console.info('[agent] Session started — ambiance bureau + clavier manuel (start user-speaking, stop bot-speaking)');
   },
 });
 
