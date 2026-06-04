@@ -4,9 +4,14 @@
  * Pipeline :
  *   Twilio SIP → LiveKit Room → Gemini Live 3.1 (Charon)
  *
- * Gemini gere tout : greeting, VAD, turn detection, transcription, reponses.
- * C'est la version qui marche le mieux : voix naturelle, reponses rapides,
- * barge-in fonctionnel. Le greeting prend 2-3s (generation Gemini).
+ * Architecture HYBRIDE (04/06) :
+ *  - VAD serveur Gemini = tours de parole + reponses (comme avant — le mode
+ *    tout-local est impossible sur 3.1 : generateReply non supporte → bot
+ *    muet, appel n°14)
+ *  - VAD Silero LOCAL = barge-in temps reel uniquement. Le VAD serveur de 3.1
+ *    n'emet ses signaux qu'en fin de tour → impossible de couper le bot
+ *    pendant qu'il parle (appel n°13). Le Silero met a jour userState en
+ *    temps reel → on coupe le playout nous-memes (session.interrupt()).
  *
  * Usage:
  *   npx tsx src/agent/index.ts dev
@@ -15,8 +20,9 @@
 
 import { readFileSync, appendFileSync, mkdirSync } from 'fs';
 import { join } from 'path';
-import { cli, type JobContext, voice, ServerOptions, defineAgent } from '@livekit/agents';
+import { cli, type JobContext, type JobProcess, voice, ServerOptions, defineAgent } from '@livekit/agents';
 import { beta as google } from '@livekit/agents-plugin-google';
+import { VAD } from '@livekit/agents-plugin-silero';
 import { AudioSource, AudioFrame, LocalAudioTrack, TrackPublishOptions, TrackSource } from '@livekit/rtc-node';
 import { StartSensitivity, EndSensitivity } from '@google/genai';
 import { buildStaticKarsPrompt } from './prompt-builder.js';
@@ -82,6 +88,14 @@ class KarsAgent extends voice.Agent {
 }
 
 export default defineAgent({
+  // Silero VAD chargé une fois par process (modèle ONNX local). Rôle : détecter
+  // la parole de l'appelant en TEMPS RÉEL pour le barge-in uniquement — les
+  // tours de parole restent au VAD serveur Gemini.
+  prewarm: async (proc: JobProcess) => {
+    // minSpeechDuration 50ms (défaut) = seuil de déclenchement du barge-in.
+    // minSilenceDuration 300ms : retour à « silence » rapide après la parole.
+    proc.userData.vad = await VAD.load({ minSilenceDuration: 300 });
+  },
   entry: async (ctx: JobContext) => {
     console.info(`[agent] Joining room ${ctx.room.name}`);
     await ctx.connect();
@@ -116,6 +130,13 @@ export default defineAgent({
     const systemPrompt = buildStaticKarsPrompt();
 
     const model = new google.realtime.RealtimeModel({
+      // Verdict A/B modèle (appel n°12, 04/06) : 2.5 native audio
+      // ('gemini-2.5-flash-native-audio-preview-12-2025') = trop LENT à
+      // l'usage → retour définitif sur 3.1. Ses limites connues (mishears
+      // "Sí, sí, obvio", pas de proactive audio / affective dialog) restent
+      // préférables à la latence du 2.5.
+      // NB : l'alias 'gemini-live-2.5-flash-native-audio' du plugin n'existe
+      // PAS sur l'API (v1beta, appel n°11 KO).
       model: 'gemini-3.1-flash-live-preview',
       apiKey: process.env.GEMINI_API_KEY,
       voice: 'Charon',
@@ -124,6 +145,11 @@ export default defineAgent({
       inputAudioTranscription: {},
       outputAudioTranscription: {},
       realtimeInputConfig: {
+        // VAD serveur = tours de parole + déclenchement des réponses. NE PAS
+        // le désactiver : en mode manuel (appel n°14), le framework déclenche
+        // les réponses via generateReply, non supporté par 3.1 → bot muet.
+        // Le barge-in, lui, est géré par le VAD Silero local (voir plus bas) :
+        // les signaux serveur n'arrivent qu'en fin de tour sur 3.1.
         automaticActivityDetection: {
           startOfSpeechSensitivity: StartSensitivity.START_SENSITIVITY_HIGH,
           // Réglages vitesse : on détecte la fin de tour plus tôt (HIGH) et on
@@ -131,7 +157,12 @@ export default defineAgent({
           // vite. À recalibrer par paliers si le bot coupe des appelants qui hésitent.
           endOfSpeechSensitivity: EndSensitivity.END_SENSITIVITY_HIGH,
           prefixPaddingMs: 200,
-          silenceDurationMs: 300,
+          // 300 → 650ms (appel n°15) : à 300ms, le bot plongeait dans chaque
+          // micro-pause de l'appelant → génération naissante interrompue par la
+          // suite de sa phrase → 3.1 met ~5-7s à s'en remettre → cascade de
+          // récupérations (trou de 20s vécu). 650ms = il attend la vraie fin de
+          // phrase. Coût : ~+350ms sur les tours normaux.
+          silenceDurationMs: 650,
         },
       },
       // Compression de contexte (fenêtre glissante). SANS ça, Gemini Live
@@ -162,17 +193,18 @@ export default defineAgent({
     });
     agent.greetingSource = greetingSource;
 
+    // NB : pas de turnHandling.interruption ici — avec un realtime model en
+    // VAD serveur, ce réglage est COURT-CIRCUITÉ par la lib (early return dans
+    // agent_activity.js:interruptByAudioActivity si capabilities.turnDetection).
+    // Les minDuration 500/200/100/50 testés n'ont jamais rien fait. Le vrai
+    // barge-in est câblé à la main plus bas (VAD Silero → session.interrupt()).
+    // Le vad passé ici fait tourner le VAD task local en parallèle : il met à
+    // jour userState en temps réel SANS toucher aux tours (les chemins de
+    // commit/EOU sont inactifs en mode realtime_llm — vérifié dans la lib).
     const session = new voice.AgentSession({
       llm: model,
+      vad: ctx.proc.userData.vad as VAD,
       aecWarmupDuration: 0,
-      turnHandling: {
-        // minDuration 500ms (défaut) → 200ms : le bot s'arrête après ~200ms de
-        // parole de l'appelant au lieu d'une demi-seconde = barge-in plus vif.
-        // Plus sûr maintenant que l'input est nettoyé (noise cancellation
-        // téléphonie). Si faux positif, falseInterruptionTimeout (2s) le fait
-        // reprendre tout seul.
-        interruption: { mode: 'vad', minDuration: 200 },
-      },
     });
 
     // Transcription complète des deux côtés, timestampée (items finaux → 1 ligne/tour, sans doublon)
@@ -216,28 +248,37 @@ export default defineAgent({
     // On NE peut PAS utiliser l'option `thinkingSound` du package : avec un
     // modèle realtime (Gemini Live), l'agent ne passe JAMAIS par l'état
     // 'thinking' (flux listening → speaking → listening), donc thinkingSound
-    // ne se déclenche jamais. On reproduit l'effet à la main sur les états qui
-    // existent vraiment :
-    //   - START quand l'APPELANT parle (user → speaking) : le bot "prend des
-    //     notes" pendant qu'on lui parle, et le clavier continue pendant le
-    //     court temps de traitement (l'agent reste 'listening' jusqu'à sa 1re
-    //     frame audio).
+    // ne se déclenche jamais.
+    //
+    // Le hook `user → speaking` ne marche pas non plus (constaté appels n°9 et
+    // n°10) : avec le VAD côté serveur de Gemini Live, le signal n'arrive qu'À
+    // LA FIN du tour de parole de l'appelant, en même temps que la
+    // transcription — et le bot répond ~100 ms après. Fenêtre de jeu réelle :
+    // quelques millisecondes → clavier inaudible par construction.
+    //
+    // Déclencheur retenu : l'état AGENT.
+    //   - START quand le bot passe en 'listening' (= il vient de finir de
+    //     parler, l'appelant parle / réfléchit) : Thomas "prend des notes"
+    //     pendant qu'il écoute. Un clip joué une fois (sans loop), il se
+    //     consomme tout seul.
     //   - STOP dès que le BOT parle (agent → speaking) : jamais par-dessus sa
-    //     voix. C'est ce qui manquait à l'ancien hook (clip qui débordait).
-    // Le greeting (clip hors-bande) n'est pas couvert : l'appelant ne parle pas
-    // encore à ce moment → pas de clavier sur l'intro. Volume subtil.
+    //     voix.
+    // Cas du greeting : le clip d'intro est hors-bande (track séparé), donc
+    // l'agent est déjà 'listening' pendant qu'il joue → on bloque le clavier
+    // jusqu'à la fin du greeting (durée connue + marge), puis on le lance.
     const KEYBOARD_VOLUME = 0.25;
     const keyboardClips = [voice.BuiltinAudioClip.KEYBOARD_TYPING, voice.BuiltinAudioClip.KEYBOARD_TYPING2];
     let botSpeaking = false;
+    let greetingDone = false;
     let typingHandle: ReturnType<typeof backgroundAudio.play> | null = null;
     const startTyping = () => {
-      if (botSpeaking) return;
+      if (botSpeaking || !greetingDone) return;
       if (typingHandle && !typingHandle.done()) return;
       const clip = keyboardClips[Math.floor(Math.random() * keyboardClips.length)];
       // play SANS loop : un clip joué jusqu'au bout (~qq s). Le loop=true
       // générait un flot d'« unhandled promise rejection » (abort du stream
-      // bouclé) ET aucun son. Le clip se consomme pendant que l'appelant parle ;
-      // stopTyping coupe la queue si le bot prend la parole avant la fin.
+      // bouclé) ET aucun son. stopTyping coupe la queue si le bot prend la
+      // parole avant la fin du clip.
       typingHandle = backgroundAudio.play({ source: clip, volume: KEYBOARD_VOLUME });
       console.info('[agent] keyboard: start');
     };
@@ -249,22 +290,109 @@ export default defineAgent({
       }
     };
 
-    // @ts-expect-error — valid at runtime
-    session.on('user_state_changed', (ev: { oldState: string; newState: string }) => {
-      if (ev.newState === 'speaking') startTyping();
-    });
+    // Déblocage du clavier à la fin du greeting (le clip démarre à l'onEnter,
+    // soit ~quelques ms avant ce setTimeout — marge 300 ms pour couvrir).
+    const greetingMs = CACHED_GREETING ? (CACHED_GREETING.length / SAMPLE_RATE) * 1000 : 0;
+    setTimeout(() => {
+      greetingDone = true;
+      startTyping();
+    }, greetingMs + 300);
+
+    // --- Watchdog anti-mutisme (appel n°16) ---
+    // Gemini 3.1 peut cesser de traiter l'audio EN PLEINE SESSION : plus aucun
+    // message serveur (même pas de transcription), mais la connexion reste
+    // « vivante » (sessionResumptionUpdate continue). Vécu à ~75 s d'appel :
+    // l'appelant parle dans le vide, définitivement. Même famille que la zone
+    // morte au démarrage (appels n°1/n°9).
+    // Détection : le VAD local voit l'appelant finir un tour de parole réel
+    // (≥ 700 ms — filtre les toux/bruits) ; si dans les 10 s le bot n'a pas
+    // commencé à répondre, on force une reconnexion via markRestartNeeded()
+    // → le plugin rouvre la session avec le handle de sessionResumption (la
+    // conversation reprend où elle en était), puis on souffle au bot de
+    // s'excuser et de faire répéter.
+    const WATCHDOG_MS = 10_000;
+    const MIN_REAL_SPEECH_MS = 700;
+    let watchdog: NodeJS.Timeout | null = null;
+    let userSpeakingSince = 0;
+    const disarmWatchdog = () => {
+      if (watchdog) { clearTimeout(watchdog); watchdog = null; }
+    };
+    const nudgeAfterRestart = () => {
+      // Via la FILE du plugin (sendClientEvent) — surtout pas via la session
+      // brute (activeSession) : au moment de la reconnexion c'est encore
+      // l'ancienne session en train de fermer → l'envoi direct a fait clore
+      // Gemini en 1007 "invalid argument" → AgentSession tuée (appel n°17).
+      // markRestartNeeded() vient de recréer la file (synchrone) : ce message
+      // sera consommé par la NOUVELLE session, après son setup.
+      try {
+        (session as any).activity?.realtimeSession?.sendClientEvent?.({
+          type: 'realtime_input',
+          value: { text: "(Problème technique : la ligne a coupé quelques secondes et tu n'as pas entendu la dernière phrase du prospect. Excuse-toi brièvement et demande-lui de répéter.)" },
+        });
+        console.info('[agent] watchdog: relance mise en file pour la nouvelle session');
+      } catch (e) {
+        console.warn('[agent] watchdog: échec de la relance', e);
+      }
+    };
+    const armWatchdog = () => {
+      disarmWatchdog();
+      watchdog = setTimeout(() => {
+        watchdog = null;
+        console.warn(`[agent] watchdog: Gemini muet ${WATCHDOG_MS / 1000}s après une prise de parole — reconnexion forcée`);
+        try {
+          (session as any).activity?.realtimeSession?.markRestartNeeded?.();
+          nudgeAfterRestart();
+        } catch (e) {
+          console.warn('[agent] watchdog: échec reconnexion', e);
+        }
+      }, WATCHDOG_MS);
+    };
+
     // @ts-expect-error — valid at runtime
     session.on('agent_state_changed', (ev: { oldState: string; newState: string }) => {
       if (ev.newState === 'speaking') {
         botSpeaking = true;
         stopTyping();
+        disarmWatchdog(); // le bot répond → Gemini est vivant
       } else {
         botSpeaking = false;
+        if (ev.newState === 'listening') startTyping();
       }
     });
 
-    console.info('[agent] Session started — ambiance bureau + clavier manuel (start user-speaking, stop bot-speaking)');
+    // Barge-in TEMPS RÉEL (04/06, appels n°13/n°14). Le VAD serveur de 3.1
+    // n'émet ses signaux qu'en fin de tour → le framework ne peut pas couper
+    // le bot pendant qu'il parle. Le VAD Silero local (passé à la session)
+    // détecte la parole de l'appelant en ~50-100 ms et met à jour userState →
+    // si le bot parle à ce moment-là, on coupe le playout nous-mêmes.
+    // Si faux positifs (écho de ligne / bruit pris pour de la parole → le bot
+    // se couperait tout seul en parlant) : monter activationThreshold du VAD
+    // (défaut 0.5) dans le prewarm.
+    // @ts-expect-error — valid at runtime
+    session.on('user_state_changed', (ev: { oldState: string; newState: string }) => {
+      if (ev.newState === 'speaking') {
+        userSpeakingSince = Date.now();
+        disarmWatchdog(); // l'appelant reparle → on repartira de la fin de SA phrase
+        if (botSpeaking) {
+          try {
+            session.interrupt();
+            console.info('[agent] barge-in: bot coupé (VAD local)');
+          } catch { /* rien à couper */ }
+        }
+      } else if (ev.oldState === 'speaking') {
+        // Fin d'un tour de parole réel → Gemini doit donner signe de vie
+        // (réponse) dans les WATCHDOG_MS, sinon reconnexion.
+        if (Date.now() - userSpeakingSince >= MIN_REAL_SPEECH_MS) armWatchdog();
+      }
+    });
+
+    console.info('[agent] Session started — ambiance bureau + clavier manuel + barge-in VAD local');
   },
 });
 
-cli.runApp(new ServerOptions({ agent: import.meta.filename }));
+// numIdleProcesses 1 : en mode dev le défaut est 0 → chaque appel spawn un
+// process de job À FROID (import tsx + chargement ONNX Silero ≈ 10 s) avant
+// de rejoindre la room → ~20 s de silence pour l'appelant (vécu : raccroché
+// avant le greeting). Avec 1 process idle pré-chauffé (prewarm inclus), le
+// job est pris instantanément. (En production le défaut est déjà 3.)
+cli.runApp(new ServerOptions({ agent: import.meta.filename, numIdleProcesses: 1 }));
