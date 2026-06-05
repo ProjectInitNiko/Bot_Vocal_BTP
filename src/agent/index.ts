@@ -390,9 +390,16 @@ export default defineAgent({
   },
 });
 
-// numIdleProcesses 1 : en mode dev le défaut est 0 → chaque appel spawn un
-// process de job À FROID (import tsx + chargement ONNX Silero ≈ 10 s) avant
-// de rejoindre la room → ~20 s de silence pour l'appelant (vécu : raccroché
-// avant le greeting). Avec 1 process idle pré-chauffé (prewarm inclus), le
-// job est pris instantanément. (En production le défaut est déjà 3.)
-cli.runApp(new ServerOptions({ agent: import.meta.filename, numIdleProcesses: 1 }));
+// VRAIE CAUSE des morts en série du 04/06 soir : « runner initialization
+// timed out » — le spawn d'un process de job (import tsx + ONNX Silero)
+// prend ~9-11 s sur cette machine, pile sur le initializeProcessTimeout par
+// défaut (10 s). Quand il perd la course, la lib abandonne le process EN
+// PLEIN APPEL (« job process orphaned », bot mort à +25 s — appel de 23:06)
+// et le pool idle hérite d'un channel fermé → ERR_IPC_CHANNEL_CLOSED →
+// crash du worker entier (22:35, 23:00). Fix : timeout 60 s + retour du
+// pool (1 process pré-chauffé = décroché immédiat).
+cli.runApp(new ServerOptions({
+  agent: import.meta.filename,
+  numIdleProcesses: 1,
+  initializeProcessTimeout: 60_000,
+}));
