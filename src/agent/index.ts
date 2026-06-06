@@ -45,8 +45,17 @@ function loadGreeting(): Int16Array | null {
   }
 }
 
-async function playGreetingOnTrack(source: AudioSource, audio: Int16Array): Promise<void> {
+// isCut : sondé à chaque frame (20 ms) — permet le barge-in PENDANT le greeting
+// (l'appelant parle → on arrête de pousser ; le buffer déjà queué est vidé par
+// clearQueue() côté handler). Sans ça, la boucle continuerait de re-remplir la
+// queue après un clearQueue et le greeting reprendrait.
+async function playGreetingOnTrack(
+  source: AudioSource,
+  audio: Int16Array,
+  isCut: () => boolean = () => false,
+): Promise<void> {
   for (let offset = 0; offset < audio.length; offset += FRAME_SAMPLES) {
+    if (isCut()) break;
     const end = Math.min(offset + FRAME_SAMPLES, audio.length);
     const data = audio.slice(offset, end);
     await source.captureFrame(new AudioFrame(data, SAMPLE_RATE, 1, data.length));
@@ -75,11 +84,12 @@ async function triggerGreeting(session: voice.AgentSession): Promise<void> {
 
 class KarsAgent extends voice.Agent {
   greetingSource: AudioSource | null = null;
+  greetingCut = false; // levé par le barge-in pendant le greeting (voir user_state_changed)
 
   override async onEnter() {
     console.info('[agent] onEnter — triggering greeting');
     if (this.greetingSource && CACHED_GREETING) {
-      playGreetingOnTrack(this.greetingSource, CACHED_GREETING);
+      playGreetingOnTrack(this.greetingSource, CACHED_GREETING, () => this.greetingCut);
     } else {
       // Fallback : Gemini fait tout
       triggerGreeting(this.session!);
@@ -405,6 +415,18 @@ export default defineAgent({
       if (ev.newState === 'speaking') {
         userSpeakingSince = Date.now();
         disarmWatchdog(); // l'appelant reparle → on repartira de la fin de SA phrase
+        // Barge-in PENDANT le greeting (06/06, appel de l'ami de Niko : il a
+        // parlé à +5 s, le greeting de 7,2 s a continué par-dessus lui). Le
+        // greeting vit sur un track séparé de la session → session.interrupt()
+        // ne le touche pas. Coupure : flag (stoppe la boucle de push) +
+        // clearQueue() (vide le ~1 s de buffer local). Gemini entend l'appelant
+        // depuis le début de session → il répondra normalement à ce qui est dit.
+        if (!greetingDone) {
+          agent.greetingCut = true;
+          try { greetingSource?.clearQueue(); } catch { /* queue déjà vide */ }
+          greetingDone = true;
+          console.info('[agent] greeting coupé (parole pendant le greeting)');
+        }
         if (botSpeaking) {
           try {
             session.interrupt();
