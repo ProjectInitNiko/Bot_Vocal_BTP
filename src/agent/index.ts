@@ -92,9 +92,11 @@ export default defineAgent({
   // la parole de l'appelant en TEMPS RÉEL pour le barge-in uniquement — les
   // tours de parole restent au VAD serveur Gemini.
   prewarm: async (proc: JobProcess) => {
-    // minSpeechDuration 50ms (défaut) = seuil de déclenchement du barge-in.
+    // minSpeechDuration 25ms (défaut 50) = seuil de déclenchement du barge-in —
+    // abaissé à l'appel n°21 (demande Niko : coupure plus rapide). Si faux
+    // positifs (bruit/écho pris pour de la parole), remonter vers 50.
     // minSilenceDuration 300ms : retour à « silence » rapide après la parole.
-    proc.userData.vad = await VAD.load({ minSilenceDuration: 300 });
+    proc.userData.vad = await VAD.load({ minSpeechDuration: 25, minSilenceDuration: 300 });
   },
   entry: async (ctx: JobContext) => {
     console.info(`[agent] Joining room ${ctx.room.name}`);
@@ -358,6 +360,19 @@ export default defineAgent({
         botSpeaking = false;
         if (ev.newState === 'listening') startTyping();
       }
+    });
+
+    // FAUX POSITIF WATCHDOG (appel n°21) : agent_state peut rester coincé sur
+    // 'speaking' pendant tout l'appel (une seule transition observée au n°21)
+    // → le disarm ci-dessus ne refire jamais, et le watchdog a tué une session
+    // SAINE pendant que le bot parlait (tir à 10 s pile pendant le playout de
+    // « Je suis Thomas… », réponse partie 0,7 s après la question). Le vrai
+    // signal « Gemini répond » est speech_created (= onGenerationCreated du
+    // chemin realtime, le « Creating speech handle » des logs) : il fire à
+    // CHAQUE génération, état agent figé ou pas.
+    // @ts-expect-error — valid at runtime
+    session.on('speech_created', () => {
+      disarmWatchdog(); // une génération démarre → Gemini est vivant
     });
 
     // Barge-in TEMPS RÉEL (04/06, appels n°13/n°14). Le VAD serveur de 3.1
