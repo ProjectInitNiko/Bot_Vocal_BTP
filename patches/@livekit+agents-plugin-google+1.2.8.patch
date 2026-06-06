@@ -1,0 +1,152 @@
+diff --git a/node_modules/@livekit/agents-plugin-google/dist/beta/realtime/realtime_api.cjs b/node_modules/@livekit/agents-plugin-google/dist/beta/realtime/realtime_api.cjs
+index 825df34..c0e0514 100644
+--- a/node_modules/@livekit/agents-plugin-google/dist/beta/realtime/realtime_api.cjs
++++ b/node_modules/@livekit/agents-plugin-google/dist/beta/realtime/realtime_api.cjs
+@@ -168,6 +168,9 @@ class RealtimeSession extends import_agents.llm.RealtimeSession {
+   responseCreatedFutures = {};
+   pendingGenerationFut;
+   sessionResumptionHandle;
++  // [PATCH bras-droit] budget de reprises en session fraîche après un close
++  // anormal (1007 « invalid argument » sur handle de resumption périmé, etc.)
++  resumeFallbackCount = 0;
+   inUserActivity = false;
+   sessionLock = new import_mutex.Mutex();
+   numRetries = 0;
+@@ -541,17 +544,34 @@ class RealtimeSession extends import_agents.llm.RealtimeSession {
+                 const truncationNote = isTruncated ? " (message may be truncated - check model name and API permissions)" : "";
+                 const errorMsg = event.reason || `WebSocket closed with code ${event.code}`;
+                 this.#logger.error(`Gemini Live session error: ${errorMsg}${truncationNote}`);
+-                this.emitError(
+-                  new import_agents.APIStatusError({
+-                    message: `${errorMsg}${truncationNote}`,
+-                    options: {
+-                      statusCode: event.code,
+-                      retryable: false,
+-                      body: event.reason ? { reason: event.reason, code: event.code, truncated: isTruncated } : null
+-                    }
+-                  }),
+-                  false
+-                );
++                if (this.resumeFallbackCount < 2 && !this.#closed) {
++                  // [PATCH bras-droit] Filet de sécurité : au lieu de tuer
++                  // l'AgentSession (erreur non-récupérable → ligne morte pour
++                  // l'appelant), on retente en session FRAÎCHE sans handle de
++                  // resumption. Le chatCtx texte est re-envoyé à la connexion
++                  // par #mainTask, donc le fil de la conversation est conservé.
++                  // Budget 2/appel pour éviter une boucle de reconnexions.
++                  this.resumeFallbackCount += 1;
++                  this.#logger.warn(
++                    `[PATCH bras-droit] close anormal (code ${event.code}) — reprise en session fraîche sans handle (tentative ${this.resumeFallbackCount}/2)`
++                  );
++                  this.sessionResumptionHandle = void 0;
++                  if (!this.sessionShouldClose.isSet) {
++                    this.markRestartNeeded();
++                  }
++                } else {
++                  this.emitError(
++                    new import_agents.APIStatusError({
++                      message: `${errorMsg}${truncationNote}`,
++                      options: {
++                        statusCode: event.code,
++                        retryable: false,
++                        body: event.reason ? { reason: event.reason, code: event.code, truncated: isTruncated } : null
++                      }
++                    }),
++                    false
++                  );
++                }
+               } else {
+                 this.#logger.debug("Gemini Live session closed:", event.code, event.reason);
+               }
+@@ -709,6 +729,15 @@ class RealtimeSession extends import_agents.llm.RealtimeSession {
+     } else if (!hasAudioData) {
+       this.#logger.debug(`(server) <- ${JSON.stringify(this.loggableServerMessage(response))}`);
+     }
++    if (response.sessionResumptionUpdate) {
++      // [PATCH bras-droit] Capter le handle AVANT le early-return ci-dessous :
++      // pendant un teardown (sessionShouldClose), les handles frais continuaient
++      // d'arriver mais étaient jetés → la reconnexion partait avec un handle
++      // périmé → 1007 « invalid argument » (appels n°18/n°19/n°21).
++      if (response.sessionResumptionUpdate.resumable && response.sessionResumptionUpdate.newHandle) {
++        this.sessionResumptionHandle = response.sessionResumptionUpdate.newHandle;
++      }
++    }
+     const unlock = await this.sessionLock.lock();
+     try {
+       if (this.sessionShouldClose.isSet || this.activeSession !== session) {
+diff --git a/node_modules/@livekit/agents-plugin-google/dist/beta/realtime/realtime_api.js b/node_modules/@livekit/agents-plugin-google/dist/beta/realtime/realtime_api.js
+index 9b2b26b..ce30682 100644
+--- a/node_modules/@livekit/agents-plugin-google/dist/beta/realtime/realtime_api.js
++++ b/node_modules/@livekit/agents-plugin-google/dist/beta/realtime/realtime_api.js
+@@ -153,6 +153,9 @@ class RealtimeSession extends llm.RealtimeSession {
+   responseCreatedFutures = {};
+   pendingGenerationFut;
+   sessionResumptionHandle;
++  // [PATCH bras-droit] budget de reprises en session fraîche après un close
++  // anormal (1007 « invalid argument » sur handle de resumption périmé, etc.)
++  resumeFallbackCount = 0;
+   inUserActivity = false;
+   sessionLock = new Mutex();
+   numRetries = 0;
+@@ -526,17 +529,34 @@ class RealtimeSession extends llm.RealtimeSession {
+                 const truncationNote = isTruncated ? " (message may be truncated - check model name and API permissions)" : "";
+                 const errorMsg = event.reason || `WebSocket closed with code ${event.code}`;
+                 this.#logger.error(`Gemini Live session error: ${errorMsg}${truncationNote}`);
+-                this.emitError(
+-                  new APIStatusError({
+-                    message: `${errorMsg}${truncationNote}`,
+-                    options: {
+-                      statusCode: event.code,
+-                      retryable: false,
+-                      body: event.reason ? { reason: event.reason, code: event.code, truncated: isTruncated } : null
+-                    }
+-                  }),
+-                  false
+-                );
++                if (this.resumeFallbackCount < 2 && !this.#closed) {
++                  // [PATCH bras-droit] Filet de sécurité : au lieu de tuer
++                  // l'AgentSession (erreur non-récupérable → ligne morte pour
++                  // l'appelant), on retente en session FRAÎCHE sans handle de
++                  // resumption. Le chatCtx texte est re-envoyé à la connexion
++                  // par #mainTask, donc le fil de la conversation est conservé.
++                  // Budget 2/appel pour éviter une boucle de reconnexions.
++                  this.resumeFallbackCount += 1;
++                  this.#logger.warn(
++                    `[PATCH bras-droit] close anormal (code ${event.code}) — reprise en session fraîche sans handle (tentative ${this.resumeFallbackCount}/2)`
++                  );
++                  this.sessionResumptionHandle = void 0;
++                  if (!this.sessionShouldClose.isSet) {
++                    this.markRestartNeeded();
++                  }
++                } else {
++                  this.emitError(
++                    new APIStatusError({
++                      message: `${errorMsg}${truncationNote}`,
++                      options: {
++                        statusCode: event.code,
++                        retryable: false,
++                        body: event.reason ? { reason: event.reason, code: event.code, truncated: isTruncated } : null
++                      }
++                    }),
++                    false
++                  );
++                }
+               } else {
+                 this.#logger.debug("Gemini Live session closed:", event.code, event.reason);
+               }
+@@ -694,6 +714,15 @@ class RealtimeSession extends llm.RealtimeSession {
+     } else if (!hasAudioData) {
+       this.#logger.debug(`(server) <- ${JSON.stringify(this.loggableServerMessage(response))}`);
+     }
++    if (response.sessionResumptionUpdate) {
++      // [PATCH bras-droit] Capter le handle AVANT le early-return ci-dessous :
++      // pendant un teardown (sessionShouldClose), les handles frais continuaient
++      // d'arriver mais étaient jetés → la reconnexion partait avec un handle
++      // périmé → 1007 « invalid argument » (appels n°18/n°19/n°21).
++      if (response.sessionResumptionUpdate.resumable && response.sessionResumptionUpdate.newHandle) {
++        this.sessionResumptionHandle = response.sessionResumptionUpdate.newHandle;
++      }
++    }
+     const unlock = await this.sessionLock.lock();
+     try {
+       if (this.sessionShouldClose.isSet || this.activeSession !== session) {

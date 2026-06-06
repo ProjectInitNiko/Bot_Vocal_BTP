@@ -5,6 +5,7 @@
   "type": "module",
   "main": "dist/agent/index.js",
   "scripts": {
+    "postinstall": "patch-package",
     "build": "tsc",
     "dev": "tsx watch src/agent/index.ts",
     "sip:setup": "tsx src/sip/setup.ts",
@@ -32,6 +33,7 @@
   "devDependencies": {
     "@types/node": "^22.0.0",
     "eslint": "^9.0.0",
+    "patch-package": "^8.0.1",
     "tsx": "^4.19.0",
     "typescript": "^5.7.0"
   },

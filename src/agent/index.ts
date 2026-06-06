@@ -209,11 +209,16 @@ export default defineAgent({
       aecWarmupDuration: 0,
     });
 
+    // Horodatage de la dernière transcription user reçue du serveur — sert au
+    // détecteur de coupures fantômes (voir le handler user_state_changed).
+    let lastUserTranscriptAt = 0;
+
     // Transcription complète des deux côtés, timestampée (items finaux → 1 ligne/tour, sans doublon)
     // @ts-expect-error — valid at runtime
     session.on('conversation_item_added', (ev: { createdAt?: number; item: { role: string; textContent?: string; interrupted?: boolean; createdAt?: number } }) => {
       const text = ev.item.textContent?.trim();
       if (!text) return;
+      if (ev.item.role === 'user') lastUserTranscriptAt = Date.now(); // anti-fantôme (voir barge-in)
       const at = ev.createdAt ?? ev.item.createdAt ?? Date.now();
       const ts = `+${((at - callStart) / 1000).toFixed(1)}s`;
       const who = ev.item.role === 'assistant' ? 'bot ' : ev.item.role === 'user' ? 'user' : ev.item.role;
@@ -383,6 +388,18 @@ export default defineAgent({
     // Si faux positifs (écho de ligne / bruit pris pour de la parole → le bot
     // se couperait tout seul en parlant) : monter activationThreshold du VAD
     // (défaut 0.5) dans le prewarm.
+    // COUPURES FANTÔMES (appel n°22, 06/06) : avec minSpeechDuration 25 ms, un
+    // burst d'écho/bruit peut déclencher le barge-in et couper le bot en pleine
+    // phrase pour rien (vécu à 12:34:04 : réponse coupée, AUCUNE transcription
+    // user → 7 s de blanc → « Vous disiez, pardon ? »). On garde la coupure
+    // immédiate (rapidité), mais si le burst était court (< PHANTOM_MAX_MS) et
+    // qu'aucune transcription user n'arrive dans PHANTOM_CONFIRM_MS, c'était un
+    // fantôme (ou un simple « hm » d'écoute) → on souffle au bot de reprendre
+    // sa phrase. Même canal que la relance watchdog (sendClientEvent, validé n°18).
+    const PHANTOM_MAX_MS = 450;
+    const PHANTOM_CONFIRM_MS = 1200;
+    let bargeInAt = 0;
+
     // @ts-expect-error — valid at runtime
     session.on('user_state_changed', (ev: { oldState: string; newState: string }) => {
       if (ev.newState === 'speaking') {
@@ -391,13 +408,34 @@ export default defineAgent({
         if (botSpeaking) {
           try {
             session.interrupt();
+            bargeInAt = Date.now();
             console.info('[agent] barge-in: bot coupé (VAD local)');
           } catch { /* rien à couper */ }
         }
       } else if (ev.oldState === 'speaking') {
+        const speechMs = Date.now() - userSpeakingSince;
         // Fin d'un tour de parole réel → Gemini doit donner signe de vie
         // (réponse) dans les WATCHDOG_MS, sinon reconnexion.
-        if (Date.now() - userSpeakingSince >= MIN_REAL_SPEECH_MS) armWatchdog();
+        if (speechMs >= MIN_REAL_SPEECH_MS) armWatchdog();
+        // Burst court juste après une coupure → vérifier que c'était bien l'appelant
+        if (bargeInAt && speechMs < PHANTOM_MAX_MS && userSpeakingSince >= bargeInAt - 100) {
+          const cutAt = bargeInAt;
+          setTimeout(() => {
+            if (lastUserTranscriptAt < cutAt) {
+              // Aucune transcription depuis la coupure → fantôme : on reprend
+              try {
+                (session as any).activity?.realtimeSession?.sendClientEvent?.({
+                  type: 'realtime_input',
+                  value: { text: "(Un bruit de ligne t'a interrompu — le prospect n'a rien dit. Reprends ta phrase là où tu en étais, naturellement, sans t'excuser.)" },
+                });
+                console.info('[agent] anti-fantôme: reprise demandée (coupure sans transcription)');
+              } catch (e) {
+                console.warn('[agent] anti-fantôme: échec de la reprise', e);
+              }
+            }
+          }, PHANTOM_CONFIRM_MS);
+          bargeInAt = 0;
+        }
       }
     });
 
